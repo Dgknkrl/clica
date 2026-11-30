@@ -1,0 +1,7 @@
+CREATE TABLE workspaces (
+    id TEXT PRIMARY KEY NOT NULL,
+    slug TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    label TEXT NOT NULL,
+    CHECK (length(slug) BETWEEN 1 AND 64),
+    CHECK (length(label) BETWEEN 1 AND 128)
+) STRICT;

@@ -1,0 +1,1 @@
+ALTER TABLE workspaces ADD COLUMN directory TEXT NOT NULL DEFAULT '';
