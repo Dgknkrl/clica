@@ -3,6 +3,10 @@ name = "termhub-desktop"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "termhub"
+path = "src/main.rs"
+
 [build-dependencies]
 tauri-build = { version = "=2.7.4", features = [] }
 
@@ -10,6 +14,10 @@ tauri-build = { version = "=2.7.4", features = [] }
 tauri-plugin-dialog = "=2.8.4"
 tauri = { version = "=2.12.5", features = [] }
 serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tempfile = "=3.27.0"
+dirs = "=7.0.0"
+termhub-core = { path = "../crates/app-core" }
 termhub-storage = { path = "../crates/storage" }
 uuid = { version = "=1.29.0", features = ["v4"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading"] }

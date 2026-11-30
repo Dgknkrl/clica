@@ -151,7 +151,7 @@ export function TerminalPanel({
 				if (key === "t" && !event.shiftKey) return false;
 				if (key === "m" && !event.shiftKey) return false;
 				if (key === "w" && !event.shiftKey) return false;
-				if (key === "a" && event.shiftKey) return false;
+				if (key === "a") return false;
 				if (key === "p" && event.shiftKey) return false;
 				if (key === "w" && event.shiftKey) return false;
 				if (event.key === "Tab") return false;
@@ -201,7 +201,6 @@ export function TerminalPanel({
 		observer.observe(container);
 		const initialFit = window.requestAnimationFrame(() => {
 			syncPtySize();
-			term.focus();
 		});
 
 		const onPointerDown = () => {

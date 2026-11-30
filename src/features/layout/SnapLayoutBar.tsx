@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { WindowMode } from "../../services/settings/appearance";
 
 export type SnapZone = {
@@ -78,6 +78,33 @@ export const SNAP_PRESETS: SnapPreset[] = [
 	},
 ];
 
+export function gridZones(count: number): SnapZone[] {
+	const rows = Math.ceil(Math.sqrt(count));
+	return Array.from({ length: rows }, (_, row) => {
+		const columns = Math.floor(count / rows) + Number(row < count % rows);
+		return Array.from({ length: columns }, (_, column) => ({
+			x: column / columns,
+			y: row / rows,
+			w: 1 / columns,
+			h: 1 / rows,
+		}));
+	}).flat();
+}
+
+function getPresets(count: number): SnapPreset[] {
+	const presets = SNAP_PRESETS.filter(
+		(preset) => preset.zones.length === count,
+	);
+	if (count === 0 || presets.length > 0) return presets;
+	return [
+		{
+			id: "grid",
+			label: count === 1 ? "Tam alan" : "Izgara",
+			zones: gridZones(count),
+		},
+	];
+}
+
 type SnapLayoutBarProps = {
 	open: boolean;
 	windowMode: WindowMode;
@@ -95,7 +122,12 @@ export function SnapLayoutBar({
 	onSnapZone,
 	onClose,
 }: SnapLayoutBarProps) {
-	const [applyAll, setApplyAll] = useState(false);
+	const [applyAll, setApplyAll] = useState(true);
+	const dialogRef = useRef<HTMLDivElement>(null);
+
+	useEffect(() => {
+		if (open) dialogRef.current?.focus();
+	}, [open]);
 
 	if (!open) return null;
 
@@ -103,13 +135,15 @@ export function SnapLayoutBar({
 
 	return (
 		<div
+			ref={dialogRef}
 			className="snap-bar"
 			role="dialog"
+			tabIndex={-1}
 			aria-label="Pencere boyut ve konum düzenleri"
 		>
 			<div className="snap-bar-head">
 				<span className="snap-bar-title">
-					Düzen Seç <kbd>Ctrl+Shift+A</kbd>
+					Düzen Seç <kbd>Ctrl+A</kbd>
 				</span>
 				{windowMode === "free" && visibleCount > 1 && (
 					<fieldset className="snap-scope-toggle" aria-label="Hedef">
@@ -144,7 +178,8 @@ export function SnapLayoutBar({
 			<div
 				className={`snap-presets${effectiveApplyAll ? " is-apply-all" : ""}`}
 			>
-				{SNAP_PRESETS.map((preset) => (
+				{visibleCount === 0 && <span>Açık terminal yok.</span>}
+				{getPresets(visibleCount).map((preset) => (
 					<div key={preset.id} className="snap-card" title={preset.label}>
 						{preset.zones.map((zone, index) => (
 							<button

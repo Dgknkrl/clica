@@ -16,6 +16,10 @@ export type Workspace = {
 	directory: string;
 };
 export type Output = { bytes: number[]; exitCode: number | null };
+export type WorkspaceLaunch = {
+	workspace: Workspace;
+	panels: { id: string; label: string; shell: Shell }[];
+};
 
 export function invoke<T>(
 	command: string,

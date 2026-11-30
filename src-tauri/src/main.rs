@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod terminal;
+mod workspace_launch;
+mod workspace_profile;
 
 use serde::Serialize;
 use std::{
@@ -146,6 +148,19 @@ async fn workspace_set_directory(
 }
 
 #[tauri::command]
+async fn workspace_delete(database: State<'_, Database>, id: String) -> Result<(), &'static str> {
+    let id = Uuid::parse_str(&id).map_err(|_| "workspace_storage")?;
+    let path = database.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        WorkspaceRepository::open(&path)
+            .and_then(|store| store.delete(&id.to_string()))
+            .map_err(storage_error)
+    })
+    .await
+    .map_err(|_| "workspace_storage")?
+}
+
+#[tauri::command]
 async fn terminal_start(
     sessions: State<'_, Sessions>,
     directory: String,
@@ -243,20 +258,53 @@ fn terminal_close(sessions: State<'_, Sessions>, id: String) -> Result<(), &'sta
     Ok(())
 }
 
+#[tauri::command]
+async fn workspace_launch_next(
+    launcher: State<'_, std::sync::Arc<workspace_launch::Launcher>>,
+    database: State<'_, Database>,
+    window: WebviewWindow,
+) -> Result<Option<workspace_launch::Launch>, String> {
+    let launcher = launcher.inner().clone();
+    let path = database.0.clone();
+    let app = window.app_handle().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        launcher.launch_next(&path, &app.state::<Sessions>())
+    })
+    .await
+    .map_err(|_| "terminal_unavailable")?;
+    if !matches!(result, Ok(None)) {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+    result
+}
+
 fn main() {
+    let context = tauri::generate_context!();
+    let (directory, launcher) = match workspace_launch::startup(&context.config().identifier) {
+        Ok(Some(startup)) => startup,
+        Ok(None) => return,
+        Err(error) => {
+            workspace_launch::console_message(&error, true);
+            std::process::exit(1);
+        }
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Sessions::default())
-        .setup(|app| {
-            let directory = app.path().app_local_data_dir()?;
-            std::fs::create_dir_all(&directory)?;
-            app.manage(Database(directory.join("termhub.db")));
-            Ok(())
-        })
+        .manage(Database(directory.join("termhub.db")))
+        .manage(std::sync::Arc::new(launcher))
         .invoke_handler(tauri::generate_handler![
             workspace_list,
             workspace_create,
+            workspace_delete,
             workspace_set_directory,
+            workspace_launch_next,
+            workspace_profile::workspace_profile_open,
+            workspace_profile::workspace_profile_detect,
+            workspace_profile::workspace_profile_save,
+            workspace_profile::workspace_profile_pick_script,
             choose_directory,
             terminal_start,
             terminal_input,
@@ -264,6 +312,6 @@ fn main() {
             terminal_resize,
             terminal_close
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("could not start the TermHub desktop host");
 }

@@ -78,6 +78,7 @@ kbd {
 
 .terminal-stage {
 	position: relative;
+	isolation: isolate;
 	width: 100%;
 	height: 100%;
 	overflow: hidden;
@@ -1250,6 +1251,45 @@ body.is-resizing-sw .pane-slot {
 	grid-column: 1 / -1;
 }
 
+.workspace-profile {
+	grid-column: 1 / -1;
+	display: grid;
+	gap: 0.55rem;
+	min-width: 0;
+}
+
+.workspace-profile-actions,
+.workspace-profile-command {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.4rem;
+	align-items: end;
+}
+
+.workspace-profile-command label {
+	display: grid;
+	flex: 1 1 8rem;
+	min-width: 0;
+	gap: 0.25rem;
+}
+
+.workspace-profile input,
+.workspace-profile select,
+.workspace-profile textarea {
+	width: 100%;
+	min-width: 0;
+}
+
+.workspace-profile textarea {
+	resize: vertical;
+	padding: 0.5rem;
+	font-family: monospace;
+	color: inherit;
+	background: #11151c;
+	border: 1px solid #343e4c;
+	border-radius: 6px;
+}
+
 .shell-pills.two-cols {
 	grid-template-columns: repeat(2, 1fr);
 }
@@ -1306,7 +1346,7 @@ body.is-resizing-sw .pane-slot {
 	background: #8de7c3;
 }
 
-/* Windows-style Snap Layout Bar (Ctrl+Shift+A) */
+/* Windows-style Snap Layout Bar (Ctrl+A) */
 .snap-bar {
 	position: fixed;
 	top: 14px;

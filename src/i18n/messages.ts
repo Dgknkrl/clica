@@ -35,10 +35,14 @@ export const messages = {
 	},
 };
 
-export function errorMessage(error: unknown) {
+export function errorMessage(error: unknown, showDetails = false) {
 	const language = messages.tr;
 	if (typeof error === "string" && Object.hasOwn(language, error)) {
 		return language[error as keyof typeof language];
+	}
+	if (showDetails) {
+		if (error instanceof Error) return error.message;
+		if (typeof error === "string" && error.trim()) return error;
 	}
 	return "İşlem tamamlanamadı.";
 }

@@ -34,7 +34,7 @@ use windows_sys::Win32::{
     },
 };
 
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellKind {
     Cmd,
@@ -237,6 +237,16 @@ impl Terminal {
         cols: u16,
         rows: u16,
     ) -> io::Result<Self> {
+        Self::start_with_args(shell, directory, cols, rows, None)
+    }
+
+    pub fn start_with_args(
+        shell: ShellKind,
+        directory: Option<&Path>,
+        cols: u16,
+        rows: u16,
+        args: Option<&[String]>,
+    ) -> io::Result<Self> {
         let cols = cols.clamp(10, 500) as i16;
         let rows = rows.clamp(4, 200) as i16;
 
@@ -260,7 +270,7 @@ impl Terminal {
         drop(pty_in_read);
         drop(pty_out_write);
 
-        let result = Self::spawn_into_pty(hpcon, shell, directory);
+        let result = Self::spawn_into_pty(hpcon, shell, directory, args);
         let (process, job) = match result {
             Ok(handles) => handles,
             Err(err) => {
@@ -309,9 +319,10 @@ impl Terminal {
         hpcon: HPCON,
         shell: ShellKind,
         directory: Option<&Path>,
+        override_args: Option<&[String]>,
     ) -> io::Result<(OwnedHandle, OwnedHandle)> {
         let (executable, args, extra_env) = shell.launch_spec()?;
-        let mut command_line = build_command_line(&executable, &args);
+        let mut command_line = build_command_line(&executable, override_args.unwrap_or(&args));
         let remove = if matches!(shell, ShellKind::GitBash) {
             &["BASH_ENV"][..]
         } else {

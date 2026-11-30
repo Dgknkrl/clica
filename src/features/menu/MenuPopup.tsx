@@ -12,6 +12,7 @@ import {
 	THEME_PRESETS,
 } from "../../services/settings/appearance";
 import { DirectoryField } from "./DirectoryField";
+import { WorkspaceProfileEditor } from "./WorkspaceProfileEditor";
 
 export type MenuTab =
 	| "workspaces"
@@ -91,6 +92,7 @@ type MenuPopupProps = {
 		label: string,
 		directory: string,
 	) => Promise<boolean>;
+	onDeleteWorkspace: (workspace: Workspace) => void;
 	onTileWindows: () => void;
 	onCascadeWindows: () => void;
 	onOpenSnapLayouts: () => void;
@@ -122,6 +124,7 @@ export function MenuPopup({
 	onSaveDirectory,
 	onOpenTerminal,
 	onCreateWorkspace,
+	onDeleteWorkspace,
 	onTileWindows,
 	onCascadeWindows,
 	onOpenSnapLayouts,
@@ -132,6 +135,7 @@ export function MenuPopup({
 	const [label, setLabel] = useState("");
 	const [slug, setSlug] = useState("");
 	const [customShell, setCustomShell] = useState<Shell>(defaultShell);
+	const [profileDirectory, setProfileDirectory] = useState("");
 	const dialogRef = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {
@@ -146,10 +150,7 @@ export function MenuPopup({
 
 	if (!open) return null;
 
-	const workspaceEntries = [
-		{ id: "", label: "Yerel oturum" },
-		...workspaces.map((row) => ({ id: row.id, label: row.label })),
-	];
+	const workspaceEntries = [{ id: "", label: "Yerel oturum" }, ...workspaces];
 	const activeWorkspaceLabel =
 		workspaceEntries.find((entry) => entry.id === workspaceId)?.label ??
 		"Yerel oturum";
@@ -210,10 +211,7 @@ export function MenuPopup({
 						type="button"
 						className="primary-btn menu-new-terminal-btn"
 						disabled={busy || loading}
-						onClick={() => {
-							onOpenTerminal();
-							onClose();
-						}}
+						onClick={() => onOpenTerminal()}
 					>
 						<span>+ Yeni Terminal</span>
 						<kbd>Ctrl+T</kbd>
@@ -296,6 +294,7 @@ export function MenuPopup({
 												<button
 													type="button"
 													className="workspace-pick"
+													disabled={busy || loading}
 													onClick={() => onSelectWorkspace(entry.id)}
 													aria-pressed={selected}
 												>
@@ -314,6 +313,30 @@ export function MenuPopup({
 													/>
 													<span>Göster</span>
 												</label>
+												{"slug" in entry && (
+													<button
+														type="button"
+														disabled={busy || loading}
+														aria-label={`${entry.label} çalışma alanını sil`}
+														className="icon-btn is-close"
+														title="Çalışma alanını sil"
+														onClick={() => onDeleteWorkspace(entry)}
+													>
+														<svg
+															aria-hidden="true"
+															width="16"
+															height="16"
+															viewBox="0 0 24 24"
+															fill="none"
+															stroke="currentColor"
+															strokeWidth="1.6"
+															strokeLinecap="round"
+															strokeLinejoin="round"
+														>
+															<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5" />
+														</svg>
+													</button>
+												)}
 											</div>
 										);
 									})}
@@ -414,10 +437,7 @@ export function MenuPopup({
 									<button
 										type="button"
 										disabled={busy || loading}
-										onClick={() => {
-											onOpenTerminal(customShell);
-											onClose();
-										}}
+										onClick={() => onOpenTerminal(customShell)}
 									>
 										Aç
 									</button>
@@ -447,6 +467,20 @@ export function MenuPopup({
 										için bir çalışma alanı seçin.
 									</p>
 								)}
+								{directory.trim() && profileDirectory !== directory.trim() && (
+									<button
+										type="button"
+										onClick={() => setProfileDirectory(directory.trim())}
+									>
+										Başlangıç profilini düzenle
+									</button>
+								)}
+								{profileDirectory && profileDirectory === directory.trim() && (
+									<WorkspaceProfileEditor
+										key={profileDirectory}
+										directory={profileDirectory}
+									/>
+								)}
 							</div>
 						)}
 
@@ -471,7 +505,7 @@ export function MenuPopup({
 									</button>
 								</div>
 								<button type="button" onClick={onOpenSnapLayouts}>
-									Hizalama Düzenlerini Aç <kbd>Ctrl+Shift+A</kbd>
+									Hizalama Düzenlerini Aç <kbd>Ctrl+A</kbd>
 								</button>
 								<div className="shortcut-list">
 									<div className="shortcut-row">
@@ -480,7 +514,7 @@ export function MenuPopup({
 									</div>
 									<div className="shortcut-row">
 										<span>Hizalama düzenleri</span>
-										<kbd>Ctrl+Shift+A</kbd>
+										<kbd>Ctrl+A</kbd>
 									</div>
 									<div className="shortcut-row">
 										<span>Çalışma alanı çubuğu</span>

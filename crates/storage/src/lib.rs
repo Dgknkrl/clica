@@ -99,6 +99,12 @@ impl WorkspaceRepository {
         Ok(updated != 0)
     }
 
+    pub fn delete(&self, id: &str) -> Result<(), StorageError> {
+        self.connection
+            .execute("DELETE FROM workspaces WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn list(&self) -> Result<Vec<Workspace>, StorageError> {
         let mut query = self
             .connection
@@ -161,6 +167,22 @@ mod tests {
 
         let reopened = WorkspaceRepository::open(&path).unwrap();
         assert_eq!(reopened.list().unwrap(), [workspace]);
+    }
+
+    #[test]
+    fn deleting_a_workspace_persists_and_preserves_other_workspaces() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("termhub.db");
+        let repository = WorkspaceRepository::open(&path).unwrap();
+        let deleted = repository.create("deleted", "Deleted", "").unwrap();
+        let retained = repository.create("retained", "Retained", "").unwrap();
+        repository.delete(&deleted.id).unwrap();
+        repository.delete(&deleted.id).unwrap();
+        drop(repository);
+
+        let reopened = WorkspaceRepository::open(&path).unwrap();
+        assert_eq!(reopened.list().unwrap(), [retained]);
+        assert!(reopened.create("deleted", "Recreated", "").is_ok());
     }
 
     #[test]

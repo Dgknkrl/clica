@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+	gridZones,
 	SnapLayoutBar,
 	type SnapPreset,
 	type SnapZone,
@@ -9,12 +10,13 @@ import {
 	type Session,
 	TerminalPanel,
 } from "../features/terminals/TerminalPanel";
-import { errorMessage } from "../i18n/messages";
+import { errorMessage, messages } from "../i18n/messages";
 import {
 	invoke,
 	type Shell,
 	shellLabels,
 	type Workspace,
+	type WorkspaceLaunch,
 } from "../services/ipc/desktop";
 import {
 	DEFAULT_SETTINGS,
@@ -42,11 +44,11 @@ function readDefaultShell(): Shell {
 	return "power_shell";
 }
 
-function readStoredWorkspace(): string {
+function readStoredWorkspace(): string | null {
 	try {
-		return window.localStorage.getItem(defaultWorkspaceKey) ?? "";
+		return window.localStorage.getItem(defaultWorkspaceKey);
 	} catch {
-		return "";
+		return null;
 	}
 }
 
@@ -176,12 +178,17 @@ export function App() {
 	);
 	const [widthWeights, setWidthWeights] = useState<Record<string, number>>({});
 	const [rowWeights, setRowWeights] = useState<Record<number, number>>({});
-	const [workspaceId, setWorkspaceId] = useState(readStoredWorkspace);
+	const [terminalPreset, setTerminalPreset] = useState<SnapPreset | null>(null);
+	const [workspaceSplit, setWorkspaceSplit] = useState<
+		"columns" | "rows" | null
+	>(null);
+	const [workspaceId, setWorkspaceId] = useState(
+		() => readStoredWorkspace() ?? "",
+	);
 	const [hiddenWorkspaces, setHiddenWorkspaces] = useState<string[]>([]);
 	const [directoryDrafts, setDirectoryDrafts] = useState<
 		Record<string, string>
 	>({});
-	const [workspaceView, setWorkspaceView] = useState<string | null>(null);
 	const [workspaceBarOpen, setWorkspaceBarOpen] = useState(false);
 	const [snapOpen, setSnapOpen] = useState(false);
 	const [menuTab, setMenuTab] = useState<MenuTab>("workspaces");
@@ -212,7 +219,8 @@ export function App() {
 				if (cancelled) return;
 				setWorkspaces(rows);
 				setWorkspaceId((current) => {
-					if (current && rows.some((row) => row.id === current)) {
+					if (current === "" && readStoredWorkspace() === "") return current;
+					if (rows.some((row) => row.id === current)) {
 						return current;
 					}
 					return rows[0]?.id ?? "";
@@ -267,6 +275,93 @@ export function App() {
 		}
 	}, []);
 
+	useEffect(() => {
+		if (loading || !window.__TAURI__) return;
+		let stopped = false;
+		let timer: number;
+
+		async function receiveLaunch() {
+			try {
+				const launch = await invoke<WorkspaceLaunch | null>(
+					"workspace_launch_next",
+				);
+				if (stopped || !launch) return;
+				const { workspace, panels } = launch;
+				setWorkspaces((previous) =>
+					previous.some((row) => row.id === workspace.id)
+						? previous.map((row) => (row.id === workspace.id ? workspace : row))
+						: [...previous, workspace],
+				);
+				selectWorkspace(workspace.id);
+				setHiddenWorkspaces((previous) =>
+					previous.filter((id) => id !== workspace.id),
+				);
+				setMaximizedId(null);
+				setMenuOpen(false);
+				setError("");
+				if (!panels.length) return;
+				const { width, height } = getStageSize();
+				const rows = computeRows(panels.map((panel) => panel.id));
+				const rects: Record<string, WindowRect> = {};
+				rows.forEach((row, y) => {
+					row.forEach((id, x) => {
+						rects[id] = {
+							x: (width * x) / row.length,
+							y: (height * y) / rows.length,
+							width: width / row.length,
+							height: height / rows.length,
+							z: ++zCounterRef.current,
+						};
+					});
+				});
+				setWindowRects((previous) => {
+					const existingCount = Object.keys(previous).length;
+					if (existingCount === 0) return rects;
+					const next = { ...previous };
+					Object.entries(rects).forEach(([id, rect], index) => {
+						next[id] = buildInitialWindowRect(
+							existingCount + index,
+							width,
+							height,
+							rect.z,
+						);
+					});
+					return next;
+				});
+				setSessions((previous) => [
+					...previous,
+					...panels.map((panel) => ({
+						...panel,
+						workspaceId: workspace.id,
+					})),
+				]);
+				setSessionOrder((previous) => [
+					...previous,
+					...panels.map((panel) => panel.id),
+				]);
+				setFocusedId(panels[0]?.id ?? null);
+				setFocusSignal((count) => count + 1);
+			} catch (failure) {
+				if (!stopped) {
+					const message = errorMessage(failure);
+					setError(
+						typeof failure === "string" && !Object.hasOwn(messages.tr, failure)
+							? failure
+							: message,
+					);
+				}
+			} finally {
+				if (!stopped) timer = window.setTimeout(receiveLaunch, 350);
+			}
+		}
+
+		timer = window.setTimeout(receiveLaunch, 0);
+		return () => {
+			stopped = true;
+			window.clearTimeout(timer);
+		};
+	}, [getStageSize, loading, selectWorkspace]);
+
 	const updateSettings = useCallback((patch: Partial<TerminalSettings>) => {
 		setSettings((previous) => {
 			const next = { ...previous, ...patch };
@@ -293,6 +388,20 @@ export function App() {
 	const activeWorkspace = workspaces.find((row) => row.id === workspaceId);
 	const directory =
 		directoryDrafts[workspaceId] ?? activeWorkspace?.directory ?? "";
+	const savedDirectory = activeWorkspace?.directory;
+
+	useEffect(() => {
+		if (!savedDirectory) return;
+		let active = true;
+		void invoke("workspace_profile_open", { directory: savedDirectory }).catch(
+			(failure) => {
+				if (active) setError(errorMessage(failure, true));
+			},
+		);
+		return () => {
+			active = false;
+		};
+	}, [savedDirectory]);
 
 	async function saveDirectory() {
 		if (!workspaceId) return;
@@ -316,9 +425,8 @@ export function App() {
 
 	function showWorkspace(id: string) {
 		selectWorkspace(id);
-		setWorkspaceView(id);
+		setHiddenWorkspaces((previous) => previous.filter((item) => item !== id));
 		setMaximizedId(null);
-		setFocusedId(null);
 	}
 
 	const bringToFront = useCallback((id: string) => {
@@ -339,11 +447,7 @@ export function App() {
 		const hiddenSet = new Set(hiddenWorkspaces);
 		const visibleSet = new Set(
 			sessions
-				.filter((session) =>
-					workspaceView === null
-						? !hiddenSet.has(session.workspaceId)
-						: session.workspaceId === workspaceView,
-				)
+				.filter((session) => !hiddenSet.has(session.workspaceId))
 				.map((session) => session.id),
 		);
 		const ordered = sessionOrder.filter((id) => visibleSet.has(id));
@@ -353,11 +457,15 @@ export function App() {
 			}
 		}
 		return ordered;
-	}, [sessions, sessionOrder, hiddenWorkspaces, workspaceView]);
+	}, [sessions, sessionOrder, hiddenWorkspaces]);
 
 	const openTerminal = useCallback(
 		async (shellOverride?: Shell) => {
 			if (busy || loading) return;
+			setMenuOpen(false);
+			setWorkspaceBarOpen(false);
+			setSnapOpen(false);
+			setFocusSignal((count) => count + 1);
 			const targetShell = shellOverride ?? defaultShell;
 			const workspace = workspaces.find((row) => row.id === workspaceId);
 			setBusy(true);
@@ -369,12 +477,19 @@ export function App() {
 					cols: 100,
 					rows: 30,
 				});
+				const projectDirectory = directory.trim();
+				if (projectDirectory && projectDirectory !== workspace?.directory) {
+					void invoke("workspace_profile_open", {
+						directory: projectDirectory,
+					}).catch((failure) => {
+						setError(errorMessage(failure, true));
+					});
+				}
 				const { width: stageW, height: stageH } = getStageSize();
-				const visibleCountInTarget = sessions.filter((session) =>
-					workspaceView === null
-						? !hiddenWorkspaces.includes(session.workspaceId) ||
-							session.workspaceId === workspaceId
-						: session.workspaceId === workspaceView,
+				const visibleCountInTarget = sessions.filter(
+					(session) =>
+						!hiddenWorkspaces.includes(session.workspaceId) ||
+						session.workspaceId === workspaceId,
 				).length;
 				const nextRect = buildInitialWindowRect(
 					visibleCountInTarget,
@@ -393,6 +508,7 @@ export function App() {
 					},
 				]);
 				setSessionOrder((previous) => [...previous, id]);
+				setMenuOpen(false);
 				setFocusedId(id);
 				setFocusSignal((count) => count + 1);
 				setMaximizedId(null);
@@ -414,7 +530,7 @@ export function App() {
 			directory,
 			getStageSize,
 			sessions,
-			workspaceView,
+
 			hiddenWorkspaces,
 		],
 	);
@@ -433,7 +549,9 @@ export function App() {
 					[...previous, workspace].sort((a, b) => a.slug.localeCompare(b.slug)),
 				);
 				selectWorkspace(workspace.id);
-				setWorkspaceView(workspace.id);
+				setHiddenWorkspaces((previous) =>
+					previous.filter((id) => id !== workspace.id),
+				);
 				setMaximizedId(null);
 				return true;
 			} catch (failure) {
@@ -445,6 +563,53 @@ export function App() {
 		},
 		[selectWorkspace],
 	);
+
+	async function deleteWorkspace(workspace: Workspace) {
+		if (busy || loading) return;
+		const hasSessions = sessions.some(
+			(session) => session.workspaceId === workspace.id,
+		);
+		const detail = hasSessions
+			? " Açık terminaller Yerel alana taşınacak."
+			: "";
+		if (
+			!window.confirm(
+				`“${workspace.label}” çalışma alanı silinsin mi?${detail}`,
+			)
+		)
+			return;
+
+		setBusy(true);
+		setError("");
+		try {
+			await invoke("workspace_delete", { id: workspace.id });
+			setWorkspaces((previous) =>
+				previous.filter((row) => row.id !== workspace.id),
+			);
+			setSessions((previous) =>
+				previous.map((session) =>
+					session.workspaceId === workspace.id
+						? { ...session, workspaceId: "" }
+						: session,
+				),
+			);
+			setDirectoryDrafts((previous) => {
+				const next = { ...previous };
+				delete next[workspace.id];
+				return next;
+			});
+			setHiddenWorkspaces((previous) =>
+				previous.filter(
+					(id) => id !== workspace.id && (!hasSessions || id !== ""),
+				),
+			);
+			if (workspaceId === workspace.id) selectWorkspace("");
+		} catch (failure) {
+			setError(errorMessage(failure));
+		} finally {
+			setBusy(false);
+		}
+	}
 
 	const closeSessionById = useCallback(
 		(id: string) => {
@@ -544,18 +709,27 @@ export function App() {
 				if (event.key === "Tab") {
 					event.preventDefault();
 					event.stopPropagation();
-					setSnapOpen(false);
-					cycleTerminal(event.shiftKey);
+					if (visibleSessionIds.length > 0) {
+						setMenuOpen(false);
+						setSnapOpen(false);
+						cycleTerminal(event.shiftKey);
+					}
 					return;
 				}
 				if (key === "t" && !event.shiftKey) {
 					event.preventDefault();
 					event.stopPropagation();
-					setSnapOpen(false);
 					void openTerminal();
 					return;
 				}
-				if (key === "a" && event.shiftKey) {
+				if (
+					key === "a" &&
+					(event.shiftKey ||
+						!(event.target instanceof HTMLElement) ||
+						event.target.matches(".xterm-helper-textarea") ||
+						(!event.target.matches("input, textarea, select") &&
+							!event.target.isContentEditable))
+				) {
 					event.preventDefault();
 					event.stopPropagation();
 					setMenuOpen(false);
@@ -610,6 +784,7 @@ export function App() {
 		openTerminal,
 		closeFocusedSession,
 		cycleTerminal,
+		visibleSessionIds.length,
 	]);
 
 	function startMoveWindow(
@@ -786,7 +961,6 @@ export function App() {
 	}
 
 	function toggleVisibleWorkspace(id: string) {
-		setWorkspaceView(null);
 		setMaximizedId(null);
 		setFocusedId(null);
 		setHiddenWorkspaces((previous) =>
@@ -797,7 +971,6 @@ export function App() {
 	}
 
 	function showAllWorkspaces() {
-		setWorkspaceView(null);
 		setHiddenWorkspaces([]);
 		setMaximizedId(null);
 		setFocusedId(null);
@@ -805,6 +978,20 @@ export function App() {
 
 	const activeWorkspaceLabel =
 		workspaces.find((row) => row.id === workspaceId)?.label ?? "Yerel";
+
+	const workspaceGroups = useMemo(() => {
+		const workspaceBySession = new Map(
+			sessions.map((session) => [session.id, session.workspaceId]),
+		);
+		const groups = new Map<string, string[]>();
+		for (const id of visibleSessionIds) {
+			const workspace = workspaceBySession.get(id) ?? "";
+			const group = groups.get(workspace);
+			if (group) group.push(id);
+			else groups.set(workspace, [id]);
+		}
+		return [...groups.values()];
+	}, [sessions, visibleSessionIds]);
 
 	const isFixedMode = settings.windowMode === "fixed";
 	const activeMaximizedId =
@@ -838,17 +1025,49 @@ export function App() {
 			};
 		}
 
-		const workspaceBySession = new Map(
-			sessions.map((session) => [session.id, session.workspaceId]),
-		);
-		const groups = new Map<string, string[]>();
-		for (const id of visibleSessionIds) {
-			const workspace = workspaceBySession.get(id) ?? "";
-			const group = groups.get(workspace);
-			if (group) group.push(id);
-			else groups.set(workspace, [id]);
+		function place(id: string, zone: SnapZone) {
+			nextRects[id] = {
+				leftPct: zone.x * 100,
+				topPct: zone.y * 100,
+				widthPct: zone.w * 100,
+				heightPct: zone.h * 100,
+			};
 		}
-		const rows = [...groups.values()].flatMap(computeRows);
+
+		if (workspaceSplit && workspaceGroups.length > 1) {
+			const size = 1 / workspaceGroups.length;
+			const columns = workspaceSplit === "columns";
+			workspaceGroups.forEach((group, index) => {
+				gridZones(group.length).forEach((zone, position) => {
+					const id = group[position];
+					if (id)
+						place(id, {
+							x: columns ? (index + zone.x) * size : zone.x,
+							y: columns ? zone.y : (index + zone.y) * size,
+							w: columns ? zone.w * size : zone.w,
+							h: columns ? zone.h : zone.h * size,
+						});
+				});
+			});
+			return {
+				fixedRects: nextRects,
+				verticalSplitters: nextV,
+				horizontalSplitters: nextH,
+			};
+		}
+		if (terminalPreset?.zones.length === visibleSessionIds.length) {
+			terminalPreset.zones.forEach((zone, index) => {
+				const id = visibleSessionIds[index];
+				if (id) place(id, zone);
+			});
+			return {
+				fixedRects: nextRects,
+				verticalSplitters: nextV,
+				horizontalSplitters: nextH,
+			};
+		}
+
+		const rows = workspaceGroups.flatMap(computeRows);
 		if (rows.length === 0) {
 			return {
 				fixedRects: nextRects,
@@ -922,7 +1141,9 @@ export function App() {
 		activeMaximizedId,
 		widthWeights,
 		rowWeights,
-		sessions,
+		workspaceGroups,
+		workspaceSplit,
+		terminalPreset,
 	]);
 
 	function startVerticalDrag(splitter: VerticalSplitter, startClientX: number) {
@@ -1031,54 +1252,38 @@ export function App() {
 		const zoneToRect = (z: SnapZone, zOrder: number): WindowRect => ({
 			x: Math.round(z.x * stageW) + Math.round(WINDOW_GAP / 2),
 			y: Math.round(z.y * stageH) + Math.round(WINDOW_GAP / 2),
-			width: Math.max(MIN_WIN_WIDTH, Math.round(z.w * stageW) - WINDOW_GAP),
-			height: Math.max(MIN_WIN_HEIGHT, Math.round(z.h * stageH) - WINDOW_GAP),
+			width: Math.max(
+				1,
+				Math.round((z.x + z.w) * stageW) -
+					Math.round(z.x * stageW) -
+					WINDOW_GAP,
+			),
+			height: Math.max(
+				1,
+				Math.round((z.y + z.h) * stageH) -
+					Math.round(z.y * stageH) -
+					WINDOW_GAP,
+			),
 			z: zOrder,
 		});
 
-		if (isFixedMode && !applyAll) {
-			updateSettings({ windowMode: "free" });
-		}
-
-		if (isFixedMode && applyAll) {
-			if (preset.id === "left-two-right") {
-				updateSettings({ windowMode: "free" });
-			} else {
-				const nextWidths: Record<string, number> = {};
-				const nextRows: Record<number, number> = {};
-				for (let i = 0; i < visibleSessionIds.length; i++) {
-					const id = visibleSessionIds[i];
-					const z = preset.zones[i % preset.zones.length];
-					if (id && z) nextWidths[id] = z.w;
-				}
-				setWidthWeights(nextWidths);
-				setRowWeights(nextRows);
-				setMaximizedId(null);
-				setSnapOpen(false);
-				setFocusSignal((count) => count + 1);
-				return;
-			}
-		}
-
 		setMaximizedId(null);
+		if (targetId) setFocusedId(targetId);
+		if (isFixedMode) {
+			setWorkspaceSplit(null);
+			setTerminalPreset(preset);
+			setSnapOpen(false);
+			setFocusSignal((count) => count + 1);
+			return;
+		}
+
 		if (applyAll) {
 			setWindowRects((previous) => {
 				const next = { ...previous };
-				for (let i = 0; i < visibleSessionIds.length; i++) {
-					const id = visibleSessionIds[i];
-					if (!id) continue;
-					const z = preset.zones[i];
-					if (z) {
-						next[id] = zoneToRect(z, ++zCounterRef.current);
-					} else {
-						next[id] = buildInitialWindowRect(
-							i,
-							stageW,
-							stageH,
-							++zCounterRef.current,
-						);
-					}
-				}
+				preset.zones.forEach((position, index) => {
+					const id = visibleSessionIds[index];
+					if (id) next[id] = zoneToRect(position, ++zCounterRef.current);
+				});
 				return next;
 			});
 		} else if (targetId) {
@@ -1086,9 +1291,17 @@ export function App() {
 				...previous,
 				[targetId]: zoneToRect(zone, ++zCounterRef.current),
 			}));
-			setFocusedId(targetId);
 		}
 		setSnapOpen(false);
+		setFocusSignal((count) => count + 1);
+	}
+
+	function splitWorkspaces(direction: "columns" | "rows") {
+		setWorkspaceSplit(direction);
+		setTerminalPreset(null);
+		setMaximizedId(null);
+		setWorkspaceBarOpen(false);
+		updateSettings({ windowMode: "fixed" });
 		setFocusSignal((count) => count + 1);
 	}
 
@@ -1117,7 +1330,7 @@ export function App() {
 			}}
 		>
 			<SnapLayoutBar
-				open={snapOpen}
+				open={snapOpen && !menuOpen}
 				windowMode={settings.windowMode}
 				hasFocused={
 					Boolean(focusedId && visibleSessionIds.includes(focusedId)) ||
@@ -1130,13 +1343,27 @@ export function App() {
 					setFocusSignal((count) => count + 1);
 				}}
 			/>
-			{workspaceBarOpen && (
+			{workspaceBarOpen && !menuOpen && (
 				<nav className="workspace-bar" aria-label="Çalışma alanı görünümü">
 					<button
 						type="button"
-						aria-pressed={
-							workspaceView === null && hiddenWorkspaces.length === 0
-						}
+						disabled={workspaceGroups.length < 2}
+						aria-pressed={isFixedMode && workspaceSplit === "columns"}
+						onClick={() => splitWorkspaces("columns")}
+					>
+						Sol / sağ böl
+					</button>
+					<button
+						type="button"
+						disabled={workspaceGroups.length < 2}
+						aria-pressed={isFixedMode && workspaceSplit === "rows"}
+						onClick={() => splitWorkspaces("rows")}
+					>
+						Üst / alt böl
+					</button>
+					<button
+						type="button"
+						aria-pressed={hiddenWorkspaces.length === 0}
 						onClick={() => {
 							showAllWorkspaces();
 							setWorkspaceBarOpen(false);
@@ -1149,12 +1376,10 @@ export function App() {
 						<button
 							key={workspace.id}
 							type="button"
-							aria-pressed={workspaceView === workspace.id}
-							onClick={() => {
-								showWorkspace(workspace.id);
-								setWorkspaceBarOpen(false);
-								setFocusSignal((count) => count + 1);
-							}}
+							aria-pressed={!hiddenWorkspaces.includes(workspace.id)}
+							disabled={busy || loading}
+							title="Ekranda göster / gizle"
+							onClick={() => toggleVisibleWorkspace(workspace.id)}
 						>
 							{workspace.label}
 						</button>
@@ -1187,6 +1412,7 @@ export function App() {
 			<div
 				ref={stageRef}
 				className="terminal-stage"
+				inert={menuOpen}
 				onPointerDown={() => {
 					if (workspaceBarOpen) setWorkspaceBarOpen(false);
 					if (snapOpen) setSnapOpen(false);
@@ -1265,7 +1491,7 @@ export function App() {
 							<TerminalPanel
 								session={session}
 								hidden={isHidden}
-								focused={focusedId === session.id}
+								focused={!menuOpen && focusedId === session.id}
 								maximized={isMax}
 								focusSignal={focusSignal}
 								settings={settings}
@@ -1441,6 +1667,7 @@ export function App() {
 			<button
 				type="button"
 				className="menu-fab"
+				inert={menuOpen}
 				onClick={() => setMenuOpen((prev) => !prev)}
 				aria-haspopup="dialog"
 				aria-expanded={menuOpen}
@@ -1488,8 +1715,12 @@ export function App() {
 				onSaveDirectory={() => void saveDirectory()}
 				onOpenTerminal={(shellOverride) => void openTerminal(shellOverride)}
 				onCreateWorkspace={createWorkspace}
+				onDeleteWorkspace={(workspace) => void deleteWorkspace(workspace)}
 				onTileWindows={() => {
 					if (isFixedMode) {
+						setWorkspaceSplit(null);
+						setTerminalPreset(null);
+						setMaximizedId(null);
 						setWidthWeights({});
 						setRowWeights({});
 					} else {
