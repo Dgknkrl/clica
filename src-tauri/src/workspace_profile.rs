@@ -116,6 +116,8 @@ fn script_task(root: &Path, path: &Path) -> Result<Task, String> {
         shell,
         args: Vec::new(),
         generated: None,
+        service: None,
+        manual: false,
     })
 }
 
@@ -170,6 +172,8 @@ fn package_task(root: &Path, folder: &Path, build: bool) -> Option<Task> {
         } else {
             Detection::Run
         }),
+        service: None,
+        manual: build,
     })
 }
 

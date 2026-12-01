@@ -231,6 +231,23 @@ pub struct Terminal {
 unsafe impl Send for Terminal {}
 
 impl Terminal {
+    pub(crate) fn owns_process(&self, pid: u32) -> bool {
+        use windows_sys::Win32::System::{
+            JobObjects::IsProcessInJob,
+            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        };
+        let Some(job) = &self.job else { return false; };
+        // SAFETY: The returned handle is checked before transferring ownership.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() { return false; }
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let mut belongs = 0;
+        // SAFETY: Both handles remain valid and belongs points to writable storage.
+        let queried =
+            unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut belongs) };
+        queried != 0 && belongs != 0
+    }
+
     pub fn start(
         shell: ShellKind,
         directory: Option<&Path>,
@@ -463,7 +480,7 @@ impl Drop for Terminal {
     }
 }
 
-fn system_directory() -> io::Result<PathBuf> {
+pub(crate) fn system_directory() -> io::Result<PathBuf> {
     let mut buffer = [0u16; 260];
     // SAFETY: The buffer is writable for the length passed.
     let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;

@@ -1,4 +1,5 @@
 use crate::{Sessions, WorkspaceDto, storage_error, validate_directory};
+use crate::workspace_services::{Managed, Service, port_owners};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
@@ -11,6 +12,7 @@ use std::{
 use termhub_core::normalize_identifier;
 use termhub_storage::{StorageError, Workspace, WorkspaceRepository};
 use uuid::Uuid;
+use tauri::{Manager, State, WebviewWindow};
 
 use crate::terminal::{ShellKind, Terminal};
 
@@ -21,6 +23,7 @@ pub struct Launcher {
     inbox: PathBuf,
     _instance_lock: File,
     running: Mutex<std::collections::HashMap<String, Vec<Uuid>>>,
+    pub(crate) managed: Mutex<std::collections::HashMap<Uuid, Managed>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -31,7 +34,7 @@ pub(crate) struct Profile {
     pub(crate) ports: Vec<u16>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Task {
     pub(crate) label: String,
@@ -47,6 +50,25 @@ pub(crate) struct Task {
     pub(crate) args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) generated: Option<Detection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) service: Option<Service>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) manual: bool,
+}
+
+impl Task {
+    pub(crate) fn start(&self, directory: &Path) -> Result<Terminal, String> {
+        let mut args = match (self.shell, &self.command, &self.script) {
+            (ShellKind::GitBash, Some(command), _) => vec!["--login".into(), "-c".into(), command.clone()],
+            (ShellKind::PowerShell, Some(command), _) => vec!["-NoLogo".into(), "-NoProfile".into(), "-Command".into(), command.clone()],
+            (ShellKind::GitBash, _, Some(script)) => vec!["--login".into(), "--".into(), format!("./{}", script.replace('\\', "/"))],
+            (ShellKind::PowerShell, _, Some(script)) => vec!["-NoLogo".into(), "-NoProfile".into(), "-File".into(), format!(".\\{script}")],
+            _ => return Err("Geçersiz çalışma alanı komutu.".into()),
+        };
+        args.extend(self.args.iter().cloned());
+        Terminal::start_with_args(self.shell, Some(&directory.join(&self.directory)), 100, 30, Some(&args))
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -64,10 +86,12 @@ pub struct Launch {
 }
 
 #[derive(Serialize)]
-struct Panel {
+pub(crate) struct Panel {
     id: String,
     label: String,
     shell: ShellKind,
+    managed: bool,
+    key: String,
 }
 
 fn default_shell() -> ShellKind {
@@ -161,6 +185,7 @@ pub(crate) fn parse_profile(directory: &Path, source: &str) -> Result<Profile, S
             _ => return Err(format!("Specify one script or command for: {}", task.label)),
         }
     }
+    crate::workspace_services::validate(&profile.terminals)?;
     Ok(profile)
 }
 
@@ -262,6 +287,7 @@ pub fn startup(identifier: &str) -> Result<Option<(PathBuf, Launcher)>, String> 
                 inbox,
                 _instance_lock: lock,
                 running: Mutex::default(),
+                managed: Mutex::default(),
             },
         ))),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -325,87 +351,110 @@ impl Launcher {
         if directory.is_empty() {
             return Err("invalid_directory".into());
         }
-        let directory = Path::new(directory);
-        let mut sessions = sessions.lock().map_err(|_| "terminal_unavailable")?;
+        let directory = PathBuf::from(directory);
+        self.launch(workspace, directory, sessions, None).map(Some)
+    }
+
+    pub(crate) fn launch(
+        &self,
+        workspace: Workspace,
+        directory: PathBuf,
+        sessions: &Sessions,
+        task_index: Option<usize>,
+    ) -> Result<Launch, String> {
+        let profile = profile(&directory)?;
+        let mut managed = self.managed.lock().map_err(|_| "terminal_unavailable")?;
+        let sessions = sessions.lock().map_err(|_| "terminal_unavailable")?;
         let mut running = self.running.lock().map_err(|_| "terminal_unavailable")?;
-        running.retain(|_, ids| ids.iter().any(|id| sessions.contains_key(id)));
-        if running.contains_key(&workspace.id) {
-            return Ok(Some(Launch {
+        running.retain(|_, ids| ids.iter().any(|id| managed.contains_key(id)));
+        if task_index.is_none() && running.contains_key(&workspace.id) {
+            return Ok(Launch {
                 workspace: workspace.into(),
                 panels: Vec::new(),
-            }));
+            });
         }
-        let profile = profile(directory)?;
-        if sessions.len() + profile.terminals.len() > 16 {
+        let tasks: Vec<_> = profile.terminals.into_iter().enumerate()
+            .filter(|(index, task)| task_index.map_or(!task.manual, |selected| selected == *index && task.manual))
+            .collect();
+        if tasks.is_empty() {
+            return Err("Başlatılacak görev bulunamadı.".into());
+        }
+        let interactive = sessions.keys().filter(|id| !managed.contains_key(id)).count();
+        if interactive + managed.len() + tasks.len() > 16 {
             return Err("session_limit".into());
         }
-        for port in profile.ports {
-            TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-                .map_err(|_| format!("{}: TCP port {port} is unavailable.", workspace.label))?;
+        if task_index.is_none() {
+            let conflicts: Vec<_> = profile.ports.into_iter()
+                .filter(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_err())
+                .collect();
+            if !conflicts.is_empty() {
+                let owners = port_owners(&conflicts, &sessions);
+                let descriptions = owners.iter().map(|owner| owner.description()).collect::<Vec<_>>().join(" · ");
+                return Err(format!("{}: {}", workspace.label, if descriptions.is_empty() { format!("TCP {conflicts:?} kullanılamıyor") } else { descriptions }));
+            }
         }
 
-        let mut started = Vec::new();
-        for task in profile.terminals {
-            let working_directory = directory.join(&task.directory);
-            let mut args = if let Some(command) = task.command {
-                match task.shell {
-                    ShellKind::GitBash => vec!["--login".into(), "-c".into(), command],
-                    ShellKind::PowerShell => vec![
-                        "-NoLogo".into(),
-                        "-NoProfile".into(),
-                        "-Command".into(),
-                        command,
-                    ],
-                    ShellKind::Cmd => return Err("Unsupported workspace shell.".into()),
-                }
-            } else {
-                let script = task.script.ok_or("Missing workspace script.")?;
-                match task.shell {
-                    ShellKind::GitBash => vec![
-                        "--login".into(),
-                        "--".into(),
-                        format!("./{}", script.replace('\\', "/")),
-                    ],
-                    ShellKind::PowerShell => vec![
-                        "-NoLogo".into(),
-                        "-NoProfile".into(),
-                        "-File".into(),
-                        format!(".\\{script}"),
-                    ],
-                    ShellKind::Cmd => {
-                        return Err("Workspace scripts support Git Bash or PowerShell.".into());
-                    }
-                }
-            };
-            args.extend(task.args);
-            let terminal = Terminal::start_with_args(
-                task.shell,
-                Some(&working_directory),
-                100,
-                30,
-                Some(&args),
-            )
-            .map_err(|error| format!("{}: {error}", task.label))?;
-            started.push((Uuid::new_v4(), task.label, task.shell, terminal));
+        let entries: Vec<_> = tasks.into_iter().map(|(index, task)| (Uuid::new_v4(), index, task)).collect();
+        let panels = entries.iter().map(|(id, index, task)| {
+            let service = Managed::new(task.clone(), directory.clone(), &entries);
+            managed.insert(*id, service);
+            Panel {
+                id: id.to_string(),
+                label: task.label.clone(),
+                shell: task.shell,
+                managed: true,
+                key: task.service.as_ref().map_or_else(|| format!("task:{index}:{}", task.label), |service| format!("service:{}", service.id)),
+            }
+        }).collect();
+        if task_index.is_none() {
+            running.insert(workspace.id.clone(), entries.iter().map(|(id, _, _)| *id).collect());
         }
-        let ids = started.iter().map(|(id, _, _, _)| *id).collect();
-        let panels = started
-            .into_iter()
-            .map(|(id, label, shell, terminal)| {
-                sessions.insert(id, terminal);
-                Panel {
-                    id: id.to_string(),
-                    label,
-                    shell,
-                }
-            })
-            .collect();
-        running.insert(workspace.id.clone(), ids);
-        Ok(Some(Launch {
+        Ok(Launch {
             workspace: workspace.into(),
             panels,
-        }))
+        })
     }
+}
+
+#[derive(Serialize)]
+pub(crate) struct SavedTask {
+    index: usize,
+    label: String,
+}
+
+#[tauri::command]
+pub(crate) async fn workspace_profile_tasks(directory: String) -> Result<Vec<SavedTask>, String> {
+    let directory = PathBuf::from(validate_directory(&directory)?);
+    if directory.as_os_str().is_empty() { return Ok(Vec::new()); }
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(source) = read_profile(&directory)? else { return Ok(Vec::new()); };
+        Ok(parse_profile(&directory, &source)?.terminals.into_iter().enumerate()
+            .filter(|(_, task)| task.manual)
+            .map(|(index, task)| SavedTask { index, label: task.label })
+            .collect())
+    }).await.map_err(|_| "workspace_storage")?
+}
+
+#[tauri::command]
+pub(crate) async fn workspace_run(
+    id: String,
+    task_index: Option<usize>,
+    launcher: State<'_, std::sync::Arc<Launcher>>,
+    database: State<'_, crate::Database>,
+    window: WebviewWindow,
+) -> Result<Launch, String> {
+    let launcher = launcher.inner().clone();
+    let database = database.0.clone();
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let workspace = WorkspaceRepository::open(&database)
+            .and_then(|repo| repo.list()).map_err(storage_error)?
+            .into_iter().find(|workspace| workspace.id == id).ok_or("workspace_storage")?;
+        let directory = validate_directory(&workspace.directory)?;
+        if directory.is_empty() { return Err("invalid_directory".into()); }
+        let directory = PathBuf::from(directory);
+        launcher.launch(workspace, directory, &app.state::<Sessions>(), task_index)
+    }).await.map_err(|_| "terminal_unavailable")?
 }
 
 #[cfg(test)]
@@ -446,6 +495,7 @@ mod tests {
             inbox,
             _instance_lock: lock,
             running: Mutex::default(),
+            managed: Mutex::default(),
         };
 
         let temporary = directory.path().join("request.tmp");

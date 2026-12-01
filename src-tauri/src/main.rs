@@ -3,6 +3,7 @@
 mod terminal;
 mod workspace_launch;
 mod workspace_profile;
+mod workspace_services;
 
 use serde::Serialize;
 use std::{
@@ -162,6 +163,7 @@ async fn workspace_delete(database: State<'_, Database>, id: String) -> Result<(
 
 #[tauri::command]
 async fn terminal_start(
+    launcher: State<'_, std::sync::Arc<workspace_launch::Launcher>>,
     sessions: State<'_, Sessions>,
     directory: String,
     shell: ShellKind,
@@ -170,8 +172,9 @@ async fn terminal_start(
 ) -> Result<String, &'static str> {
     let directory = validate_directory(&directory)?;
     let directory = (!directory.is_empty()).then(|| Path::new(directory));
+    let managed = launcher.managed.lock().map_err(|_| "terminal_unavailable")?;
     let mut sessions = sessions.lock().map_err(|_| "terminal_unavailable")?;
-    if sessions.len() >= 16 {
+    if managed.len() + sessions.keys().filter(|id| !managed.contains_key(id)).count() >= 16 {
         return Err("session_limit");
     }
     let id = Uuid::new_v4();
@@ -199,16 +202,20 @@ fn session_id(value: &str) -> Result<Uuid, &'static str> {
 }
 
 #[tauri::command]
-fn terminal_read(sessions: State<'_, Sessions>, id: String) -> Result<ReadResult, &'static str> {
+fn terminal_read(sessions: State<'_, Sessions>, launcher: State<'_, std::sync::Arc<workspace_launch::Launcher>>, id: String) -> Result<ReadResult, &'static str> {
     let id = session_id(&id)?;
+    let mut managed = launcher.managed.lock().map_err(|_| "terminal_unavailable")?;
     let mut sessions = sessions.lock().map_err(|_| "terminal_unavailable")?;
     let (bytes, exit_code) = sessions
         .get_mut(&id)
         .ok_or("session_closed")?
         .read()
         .map_err(|_| "terminal_unavailable")?;
-    if exit_code.is_some() {
+    if let Some(code) = exit_code {
         sessions.remove(&id);
+        if let Some(entry) = managed.get_mut(&id) {
+            entry.exited(code);
+        }
     }
     Ok(ReadResult { bytes, exit_code })
 }
@@ -248,13 +255,15 @@ fn terminal_resize(
 }
 
 #[tauri::command]
-fn terminal_close(sessions: State<'_, Sessions>, id: String) -> Result<(), &'static str> {
+fn terminal_close(sessions: State<'_, Sessions>, launcher: State<'_, std::sync::Arc<workspace_launch::Launcher>>, id: String) -> Result<(), &'static str> {
     let id = session_id(&id)?;
+    let mut managed = launcher.managed.lock().map_err(|_| "terminal_unavailable")?;
     let terminal = sessions
         .lock()
         .map_err(|_| "terminal_unavailable")?
         .remove(&id);
     drop(terminal);
+    managed.remove(&id);
     Ok(())
 }
 
@@ -301,6 +310,12 @@ fn main() {
             workspace_delete,
             workspace_set_directory,
             workspace_launch_next,
+            workspace_launch::workspace_profile_tasks,
+            workspace_launch::workspace_run,
+            workspace_services::service_status,
+            workspace_services::service_restart,
+            workspace_services::service_open,
+            workspace_services::workspace_ports,
             workspace_profile::workspace_profile_open,
             workspace_profile::workspace_profile_detect,
             workspace_profile::workspace_profile_save,
